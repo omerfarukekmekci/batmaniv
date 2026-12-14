@@ -66,6 +66,7 @@ class Batman : public RoutingProtocolBase, public UdpSocket::ICallback
     uint16_t ownSeq = 0;
     std::map<Ipv4Address, std::set<uint16_t>> echoSeqs;  // own seqNums echoed back by each neighbor
     std::map<Ipv4Address, OriginatorEntry> originators;
+    std::map<Ipv4Address, cStdDev> localTqStats;   // TQ_local samples (every purgeInterval, after 20 s), for the report
 
     // signals
     static simsignal_t ogmSentSignal;

@@ -178,12 +178,16 @@ void Batman::sendOgm(const Ptr<BatmanOgm>& ogm, simtime_t delay)
 void Batman::finish()
 {
     recordScalar("finalOriginatorCount", (double)originators.size());
+    for (const auto& s : localTqStats) {
+        recordScalar(("localTqMean " + s.first.str()).c_str(), s.second.getMean());
+        recordScalar(("localTqSamples " + s.first.str()).c_str(), s.second.getCount());
+    }
 
     // per-neighbor link quality and per-originator route, for the report
     for (const auto& it : originators) {
         const Ipv4Address& a = it.first;
         const OriginatorEntry& o = it.second;
-        if (o.neighbors.count(a)) {   // direct neighbor
+        if (receiveCount(a) > 0 || echoCount(a) > 0) {   // direct neighbor
             std::string n = a.str();
             recordScalar(("localTq " + n).c_str(), computeLocalTq(a));
             recordScalar(("rqCount " + n).c_str(), receiveCount(a));
@@ -195,6 +199,9 @@ void Batman::finish()
             recordScalar(("route " + a.str() + " nextHop lastOctet").c_str(), (double)(o.bestNextHop.getInt() & 0xff));
             recordScalar(("route " + a.str() + " tq").c_str(), o.bestTq);
         }
+        for (auto r : o.hnaRoutes)
+            recordScalar(("hnaRoute " + r->getDestination().str() + "/" + std::to_string(r->getNetmask().getNetmaskLength())
+                          + " via " + r->getGateway().str() + " announcedBy " + a.str()).c_str(), 1);
     }
 }
 
@@ -545,6 +552,13 @@ void Batman::purgeOriginators()
     }
     if (countChanged)
         emit(originatorCountSignal, (long)originators.size());
+
+    // TQ_local samples of direct neighbors, for the report
+    if (now >= 20) {
+        for (const auto& it : originators)
+            if (it.second.neighbors.count(it.first) || echoSeqs.count(it.first))
+                localTqStats[it.first].collect(computeLocalTq(it.first));
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -22,6 +22,9 @@ class RouteChangeMeter : public cSimpleModule, public cListener
         top->subscribe(routeDeletedSignal, this);
     }
 
+    // Batman's own long-valued routeChanged signal: not counted here
+    virtual void receiveSignal(cComponent *source, simsignal_t id, intval_t value, cObject *details) override {}
+
     virtual void receiveSignal(cComponent *source, simsignal_t id, cObject *obj, cObject *details) override
     {
         if (dynamic_cast<Ipv4Route *>(obj) == nullptr)
@@ -42,7 +45,7 @@ class RouteChangeMeter : public cSimpleModule, public cListener
         int numNodes = 0;
         for (cModule::SubmoduleIterator it(top); !it.end(); ++it) {
             cModule *node = *it;
-            cModule *ip = node->getModuleByPath(".ipv4.ip");
+            cModule *ip = node->findModuleByPath(".ipv4.ip");
             if (!ip)
                 continue;
             numNodes++;
