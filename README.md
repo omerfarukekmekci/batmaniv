@@ -34,9 +34,11 @@ No provided module, gate, parameter, signal or message-field name was changed.
 IDE: File > Import > Existing Projects into Workspace (this folder), tick the INET project
 under Project Properties > Project References, then Project > Build Project.
 
-Command line (in the OMNeT++ shell, `mingwenv.cmd` on Windows), with `INET` set to the INET root:
+Command line (in the OMNeT++ shell, `mingwenv.cmd` on Windows), with `INET` set to the INET root.
+On Windows write the path as `/c/...`, not `C:/...`:
 
 ```
+export INET=/path/to/inet-4.7.0
 cd src
 opp_makemake -f --deep -O out -o batman_hw -KINET_PROJ=$INET -DINET_IMPORT \
     -I'$(INET_PROJ)/src' -L'$(INET_PROJ)/src' -l'INET$(D)' --make-so
@@ -53,9 +55,12 @@ undefined symbol. Add `INET_API` in front of the definition in
 From `simulations/` (on Windows put `$INET/src` on `PATH` so that `libINET.dll` is found):
 
 ```
-export NEDPATH=".:../src:$INET/src"        # use ';' as separator on Windows
-opp_runall -j8 opp_run -u Cmdenv -m -l ../src/batman_hw -l $INET/src/INET -c <CONFIG>
+opp_runall -b1 -j8 opp_run -u Cmdenv -m -l ../src/batman_hw -l $INET/src/INET \
+    -n . -n ../src -n $INET/src -c <CONFIG>
 ```
+
+`-b1` starts every run in its own process. It is needed to reproduce our numbers exactly: when several
+runs share one process, the later ones give slightly different results.
 
 | Configuration | Runs | Content |
 |---|---|---|
@@ -70,7 +75,7 @@ opp_runall -j8 opp_run -u Cmdenv -m -l ../src/batman_hw -l $INET/src/INET -c <CO
 | `Q3_FailureBusiest` | 30 | supplement: as `Q3_Failure`, but the busiest relay (hosts 10–29) of each single run shuts down |
 | `Q3_OgmInterval` | 40 | B.A.T.M.A.N., ogmInterval ∈ {0.5, 1, 2, 4} s × 10 seeds |
 
-A single run, e.g. `opp_run -u Cmdenv -l ../src/batman_hw -l $INET/src/INET -c Q1_Diamond -r 0`;
+A single run, e.g. `opp_run -u Cmdenv -l ../src/batman_hw -l $INET/src/INET -n . -n ../src -n $INET/src -c Q1_Diamond -r 0`;
 in Qtenv omit `-u Cmdenv`.
 
 Q3 uses separate RNG streams for mobility (rng 1) and traffic (rng 2), so node positions,
@@ -87,3 +92,7 @@ python3 analyze.py          # needs numpy, scipy, matplotlib (shipped with OMNeT
 
 Plots are written to `analysis/plots/`, tables to `analysis/tables_q1_q2_q3.md`.
 Every error bar and ± value is the 95% confidence interval of the mean over the seeds.
+
+The submitted archive contains the `.sca` and `.vec` files of seed 0 for each configuration in
+`simulations/results/`, and our full tables and plots (all seeds) in `analysis/`. Run all configurations
+before `analyze.py` to reproduce them; it overwrites the tables and plots.
