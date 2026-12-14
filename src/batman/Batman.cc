@@ -240,11 +240,12 @@ void Batman::sendOwnOgm()
     emit(ogmSentSignal, 1L);
     ownSeq++;   // 16-bit, wraps around
 
-    // forget echoes that fell out of the window
+    // forget echoes that fell out of the window; echoCount() skips the newest own
+    // OGM, so its window reaches one sequence number further back
     for (auto it = echoSeqs.begin(); it != echoSeqs.end();) {
         auto& seqs = it->second;
         for (auto s = seqs.begin(); s != seqs.end();) {
-            if (!inWindow(*s, (uint16_t)(ownSeq - 1)))
+            if (seqNewer((uint16_t)(ownSeq - 1 - windowSize), *s))
                 s = seqs.erase(s);
             else
                 ++s;
