@@ -4,8 +4,8 @@
 
 | Name | Student number |
 |---|---|
-| <name 1> | <number 1> |
-| <name 2> | <number 2> |
+| Ömer Faruk Ekmekçi  | 150230046 |
+| Beyza Kaya | 150240720 |
 
 Tested with OMNeT++ 6.4.0 and INET 4.7.0 (Windows 11, clang64 toolchain shipped with OMNeT++).
 
@@ -24,7 +24,7 @@ simulations/Q3Stats.ned          added: Q3_MeshStats = Q3_Mesh + RouteChangeMete
 simulations/omnetpp.ini          all configurations
 analysis/analyze.py              produces all plots (95% confidence intervals) and tables
 simulations/Q2_Gateway.anf       result analysis file for the OMNeT++ IDE
-screenshots/                     Qtenv, routing table and result analysis screenshots
+report/screenshots/              Qtenv, routing table and result analysis screenshots
 ```
 
 No provided module, gate, parameter, signal or message-field name was changed.
