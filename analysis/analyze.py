@@ -391,7 +391,7 @@ def busiest_relay():
     return ranking[0][0] if ranking else None
 
 
-FAIL_T = 120.0        # host[12] shuts down
+FAIL_T = 120.0        # the relay shuts down
 MIN_GAP = 0.3         # three packet intervals
 
 
@@ -408,10 +408,11 @@ def recovery_time(sent, arrived):
     return late.min() - FAIL_T if len(late) else float("inf")
 
 
-def q3_failure(baseline):
-    """baseline: 30-node Q3_Density runs. They use the same seeds and are identical to the
-    Q3_Failure runs until the shutdown, so they show what each flow does without a failure."""
-    runs = load("Q3_Failure")
+def q3_failure(config, what, plot, baseline):
+    """config: Q3_Failure (one fixed relay) or Q3_FailureBusiest (busiest relay of each run).
+    baseline: 30-node Q3_Density runs. They use the same seeds and are identical to the
+    failure runs until the shutdown, so they show what each flow does without a failure."""
+    runs = load(config)
     base = {(r.itervars["router"], r.rep): r for r in baseline}
     none = (np.array([]), np.array([]))
     flow_rec = defaultdict(list)      # recovery time of every affected flow
@@ -423,7 +424,7 @@ def q3_failure(baseline):
         router = ROUTER_NAMES[r.itervars["router"].strip('"')]
         b = base.get((r.itervars["router"], r.rep))
         if b is None:
-            print(f"Q3_Failure: no Q3_Density baseline for {router} seed {r.rep}, run skipped")
+            print(f"{config}: no Q3_Density baseline for {router} seed {r.rep}, run skipped")
             continue
         pdr[router].append(q3_metrics(r)["PDR"])
         pdr_base[router].append(q3_metrics(b)["PDR"])
@@ -454,10 +455,10 @@ def q3_failure(baseline):
         m, h, n = ci95(seed_rec[ro])
         rows.append((ro, fmt(m, h), n, len(flow_rec[ro]) + unrecovered[ro], unrecovered[ro], active[ro], flows[ro],
                      fmt(*ci95(pdr[ro])[:2], 3), fmt(*ci95(pdr_base[ro])[:2], 3)))
-    table("Q3_Failure – route recovery time after the relay shuts down at t = 120 s",
+    table(f"{config} – route recovery time after {what} shuts down at t = 120 s",
           ["protocol", "recovery time [s]", "seeds with a recovered flow", "affected flows", "never recovered",
            "flows delivering before the shutdown", "flows in total", "PDR", "PDR without failure"], rows)
-    table("Q3_Failure – affected flows (recovery time without failure = same seed in Q3_Density)",
+    table(f"{config} – affected flows (recovery time without failure = same seed in Q3_Density)",
           ["protocol", "seed", "flow", "recovery time [s]", "without failure [s]"], details)
     plt.figure(figsize=(6, 4))
     for x, ro in enumerate(ROUTER_ORDER):
@@ -471,10 +472,10 @@ def q3_failure(baseline):
     plt.xlim(-0.5, len(ROUTER_ORDER) - 0.5)
     plt.ylim(bottom=0)
     plt.ylabel("route recovery time [s]")
-    plt.title("Q3_Failure: recovery time (dots: affected flows)")
+    plt.title(f"{config}: recovery time (dots: affected flows)")
     plt.grid(True, axis="y", alpha=0.3)
     plt.tight_layout()
-    plt.savefig(os.path.join(PLOTS, "q3_failure_recovery.png"), dpi=150)
+    plt.savefig(os.path.join(PLOTS, plot), dpi=150)
     plt.close()
 
 
@@ -488,7 +489,9 @@ def q3():
         q3_sweep("Q3_OgmInterval", "ogmInterval", "ogmInterval [s]", "q3_ogminterval")
     print("busiest relay:", busiest_relay())
     if glob.glob(os.path.join(RESULTS, "Q3_Failure-*.sca")):
-        q3_failure(base30)
+        q3_failure("Q3_Failure", "host[12]", "q3_failure_recovery.png", base30)
+    if glob.glob(os.path.join(RESULTS, "Q3_FailureBusiest-*.sca")):
+        q3_failure("Q3_FailureBusiest", "the busiest relay of each run", "q3_failure_busiest_recovery.png", base30)
 
 
 PARTS = {"q1": [q1_chain, q1_diamond, q1_grid], "q2": [q2_gateway, q2_asymmetric], "q3": [q3]}

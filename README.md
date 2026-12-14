@@ -23,6 +23,8 @@ simulations/BatmanNetworks.ned   Q1_Chain, Q1_Diamond, Q1_Grid, Q2_Gateway, Q2_A
 simulations/Q3Stats.ned          added: Q3_MeshStats = Q3_Mesh + RouteChangeMeter
 simulations/omnetpp.ini          all configurations
 analysis/analyze.py              produces all plots (95% confidence intervals) and tables
+simulations/Q2_Gateway.anf       result analysis file for the OMNeT++ IDE
+screenshots/                     Qtenv, routing table and result analysis screenshots
 ```
 
 No provided module, gate, parameter, signal or message-field name was changed.
@@ -65,6 +67,7 @@ opp_runall -j8 opp_run -u Cmdenv -m -l ../src/batman_hw -l $INET/src/INET -c <CO
 | `Q3_Density` | 120 | 3 protocols × {10, 20, 30, 40} nodes × 10 seeds |
 | `Q3_Mobility` | 120 | 3 protocols × max speed {2, 5, 10, 20} m/s × 10 seeds (0 m/s = Q3_Density, 30 nodes) |
 | `Q3_Failure` | 30 | 3 protocols × 10 seeds, host[12] shuts down at t = 120 s |
+| `Q3_FailureBusiest` | 30 | supplement: as `Q3_Failure`, but the busiest relay (hosts 10–29) of each single run shuts down |
 | `Q3_OgmInterval` | 40 | B.A.T.M.A.N., ogmInterval ∈ {0.5, 1, 2, 4} s × 10 seeds |
 
 A single run, e.g. `opp_run -u Cmdenv -l ../src/batman_hw -l $INET/src/INET -c Q1_Diamond -r 0`;
