@@ -1,6 +1,7 @@
 #ifndef __BATMAN_HW_BATMAN_H
 #define __BATMAN_HW_BATMAN_H
 
+#include <algorithm>
 #include <map>
 #include <set>
 #include <vector>
@@ -107,6 +108,14 @@ class Batman : public RoutingProtocolBase, public UdpSocket::ICallback
     virtual void removeRoutes(OriginatorEntry& orig);                                     // Q1.4
     virtual void purgeOriginators();                                                      // Q1.4
     virtual void installHnaRoutes(OriginatorEntry& orig);                                 // Q2.1
+
+    // ---- additional helpers ----
+    int keepSpan() const { return std::max(windowSize, tqAverageWindow + 1); }
+    bool inKeepSpan(uint16_t seq, uint16_t cur) const { int d = (int16_t)(cur - seq); return d >= 0 && d < keepSpan(); }
+    int receiveCount(const Ipv4Address& neighbor) const;   // RQ count: neighbor's own OGMs received directly
+    int echoCount(const Ipv4Address& neighbor) const;      // EQ count: own OGMs echoed back by the neighbor
+    void pruneOriginator(OriginatorEntry& orig);
+    void dropOgm(int rule) { emit(ogmDroppedSignal, (long)rule); }
 
   public:
     virtual ~Batman();

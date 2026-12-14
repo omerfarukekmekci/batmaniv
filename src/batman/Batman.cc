@@ -178,6 +178,24 @@ void Batman::sendOgm(const Ptr<BatmanOgm>& ogm, simtime_t delay)
 void Batman::finish()
 {
     recordScalar("finalOriginatorCount", (double)originators.size());
+
+    // per-neighbor link quality and per-originator route, for the report
+    for (const auto& it : originators) {
+        const Ipv4Address& a = it.first;
+        const OriginatorEntry& o = it.second;
+        if (o.neighbors.count(a)) {   // direct neighbor
+            std::string n = a.str();
+            recordScalar(("localTq " + n).c_str(), computeLocalTq(a));
+            recordScalar(("rqCount " + n).c_str(), receiveCount(a));
+            recordScalar(("eqCount " + n).c_str(), echoCount(a));
+        }
+        for (const auto& n : o.neighbors)
+            recordScalar(("avgTq " + a.str() + " via " + n.first.str()).c_str(), averageTq(o, n.second));
+        if (!o.bestNextHop.isUnspecified()) {
+            recordScalar(("route " + a.str() + " nextHop lastOctet").c_str(), (double)(o.bestNextHop.getInt() & 0xff));
+            recordScalar(("route " + a.str() + " tq").c_str(), o.bestTq);
+        }
+    }
 }
 
 // ============================================================================
@@ -185,58 +203,377 @@ void Batman::finish()
 // Keep the method signatures. Add members to Batman.h as needed.
 // ============================================================================
 
-// Q1.1: build and broadcast the node's own OGM (use sendOgm()).
+// ---------------------------------------------------------------------------
+// Q1.1: own OGM
+// ---------------------------------------------------------------------------
 void Batman::sendOwnOgm()
 {
-    // TODO
+    Ipv4Address self = getSelfAddress();
+    auto ogm = makeShared<BatmanOgm>();
+    ogm->setVersion(4);
+    ogm->setOriginator(self);
+    ogm->setPrevSender(self);
+    ogm->setTtl(ttl);
+    ogm->setSeqNum(ownSeq);
+    ogm->setTq(TQ_MAX);
+
+    // Q2.1: Host Network Announcement, 5 bytes per entry
+    if (!ownHna.empty()) {
+        size_t n = ownHna.size();
+        ogm->setHnaPrefixArraySize(n);
+        ogm->setHnaPrefixLengthArraySize(n);
+        for (size_t i = 0; i < n; i++) {
+            ogm->setHnaPrefix(i, ownHna[i].first);
+            ogm->setHnaPrefixLength(i, (uint8_t)ownHna[i].second);
+        }
+        ogm->setChunkLength(B(20 + 5 * (int)n));
+    }
+
+    sendOgm(ogm, uniform(0, ogmJitterPar->doubleValue()));
+    emit(ogmSentSignal, 1L);
+    ownSeq++;   // 16-bit, wraps around
+
+    // forget echoes that fell out of the window
+    for (auto it = echoSeqs.begin(); it != echoSeqs.end();) {
+        auto& seqs = it->second;
+        for (auto s = seqs.begin(); s != seqs.end();) {
+            if (!inWindow(*s, (uint16_t)(ownSeq - 1)))
+                s = seqs.erase(s);
+            else
+                ++s;
+        }
+        if (seqs.empty())
+            it = echoSeqs.erase(it);
+        else
+            ++it;
+    }
 }
 
-// Q1.3: TQ_local toward a direct neighbor from RQ and EQ (Q2.2: asymmetric penalty).
+// ---------------------------------------------------------------------------
+// Q1.3: link quality
+// ---------------------------------------------------------------------------
+
+// RQ count: how many of the neighbor's own OGMs (its last windowSize sequence
+// numbers) arrived directly from the neighbor.
+int Batman::receiveCount(const Ipv4Address& neighbor) const
+{
+    auto oit = originators.find(neighbor);
+    if (oit == originators.end() || !oit->second.hasSeq)
+        return 0;
+    auto nit = oit->second.neighbors.find(neighbor);
+    if (nit == oit->second.neighbors.end())
+        return 0;
+    int count = 0;
+    for (const auto& e : nit->second.tqBySeq)
+        if (inWindow(e.first, oit->second.curSeq))
+            count++;
+    return count;
+}
+
+// EQ count: how many of our own last windowSize OGMs the neighbor echoed back.
+// The newest own OGM is skipped because its echo may still be on the way.
+int Batman::echoCount(const Ipv4Address& neighbor) const
+{
+    auto it = echoSeqs.find(neighbor);
+    if (it == echoSeqs.end())
+        return 0;
+    uint16_t cur = (uint16_t)(ownSeq - 2);
+    int count = 0;
+    for (uint16_t s : it->second)
+        if (inWindow(s, cur))
+            count++;
+    return count;
+}
+
 int Batman::computeLocalTq(const Ipv4Address& neighbor)
 {
-    // TODO
-    return 0;
+    int rq = receiveCount(neighbor);
+    if (rq == 0)
+        return 0;
+    int eq = echoCount(neighbor);
+    // TQ = EQ / RQ, limited to 1, on the 0..255 scale
+    int tq = std::min(TQ_MAX, eq * TQ_MAX / rq);
+
+    // Q2.2: asymmetric link penalty
+    if (useAsymmetricPenalty) {
+        int64_t W = windowSize;
+        int64_t miss = W - std::min<int64_t>(rq, W);
+        int64_t tqAsym = TQ_MAX - (TQ_MAX * miss * miss * miss) / (W * W * W);
+        tq = (int)(tq * tqAsym / TQ_MAX);
+    }
+    return tq;
 }
 
-// Q1.3: path TQ of one (originator, neighbor) pair, averaged over the
-// tqAverageWindow sequence numbers before the newest one (missing = 0).
+// Path TQ via one neighbor: average over the tqAverageWindow sequence numbers
+// before the newest one; a missing sequence number counts as 0.
 int Batman::averageTq(const OriginatorEntry& orig, const NeighborEntry& neigh) const
 {
-    // TODO
-    return 0;
+    if (!orig.hasSeq || tqAverageWindow <= 0)
+        return 0;
+    int sum = 0;
+    for (int k = 1; k <= tqAverageWindow; k++) {
+        auto it = neigh.tqBySeq.find((uint16_t)(orig.curSeq - k));
+        if (it != neigh.tqBySeq.end())
+            sum += it->second;
+    }
+    return sum / tqAverageWindow;
 }
 
-// Q1.2: receive rules, window update, path TQ, route update, rebroadcast.
-// Emit ogmDropped with the rule number whenever an OGM is dropped.
+// Drops per-sequence state that is too old to matter.
+void Batman::pruneOriginator(OriginatorEntry& orig)
+{
+    for (auto& n : orig.neighbors) {
+        auto& m = n.second.tqBySeq;
+        for (auto it = m.begin(); it != m.end();) {
+            if (!inKeepSpan(it->first, orig.curSeq))
+                it = m.erase(it);
+            else
+                ++it;
+        }
+    }
+    for (auto it = orig.rebroadcastSeqs.begin(); it != orig.rebroadcastSeqs.end();) {
+        if (!inKeepSpan(*it, orig.curSeq))
+            it = orig.rebroadcastSeqs.erase(it);
+        else
+            ++it;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Q1.2: receive and forward
+// ---------------------------------------------------------------------------
 void Batman::processOgm(Packet *packet, const Ipv4Address& sender)
 {
     const auto& ogm = packet->peekAtFront<BatmanOgm>();
-    // TODO
+    Ipv4Address self = getSelfAddress();
+    Ipv4Address origAddr = ogm->getOriginator();
+    uint16_t seq = ogm->getSeqNum();
+
+    // rule 1: wrong version, or our own transmission
+    if (ogm->getVersion() != 4 || sender == self) {
+        dropOgm(1);
+        return;
+    }
+    // rule 2: our own OGM coming back; count the echo first
+    if (origAddr == self) {
+        if (ogm->getDirectLink() && ogm->getPrevSender() == self) {
+            if (inWindow(seq, (uint16_t)(ownSeq - 1)))
+                echoSeqs[sender].insert(seq);
+        }
+        dropOgm(2);
+        return;
+    }
+    // rule 3: we already forwarded this OGM
+    if (ogm->getPrevSender() == self) {
+        dropOgm(3);
+        return;
+    }
+    // rule 4: too old, or duplicate from the same neighbor
+    auto oit = originators.find(origAddr);
+    if (oit != originators.end()) {
+        const OriginatorEntry& o = oit->second;
+        if (o.hasSeq && !seqNewer(seq, o.curSeq) && !inWindow(seq, o.curSeq)) {
+            dropOgm(4);
+            return;
+        }
+        auto nit = o.neighbors.find(sender);
+        if (nit != o.neighbors.end() && nit->second.tqBySeq.count(seq)) {
+            dropOgm(4);
+            return;
+        }
+    }
+
+    // accepted: update the window
+    bool newOriginator = (oit == originators.end());
+    OriginatorEntry& orig = originators[origAddr];
+    if (newOriginator)
+        emit(originatorCountSignal, (long)originators.size());
+    if (!orig.hasSeq || seqNewer(seq, orig.curSeq)) {
+        orig.curSeq = seq;
+        orig.hasSeq = true;
+    }
+    orig.lastSeen = simTime();
+    NeighborEntry& neigh = orig.neighbors[sender];
+    neigh.lastSeen = simTime();
+    neigh.tqBySeq[seq] = 0;     // counts for RQ already if sender == originator
+    pruneOriginator(orig);
+
+    // path TQ of this copy
+    int localTq = computeLocalTq(sender);
+    int tqPath = ogm->getTq() * localTq / TQ_MAX;
+    neigh.tqBySeq[seq] = tqPath;
+
+    // Q2.1: announced networks
+    std::vector<std::pair<Ipv4Address, int>> hna;
+    for (size_t i = 0; i < ogm->getHnaPrefixArraySize(); i++) {
+        int len = i < ogm->getHnaPrefixLengthArraySize() ? ogm->getHnaPrefixLength(i) : 32;
+        hna.push_back({ogm->getHnaPrefix(i), len});
+    }
+    bool hnaChanged = (hna != orig.hna);
+    if (hnaChanged)
+        orig.hna = hna;
+
+    // route selection
+    Ipv4Address oldHop = orig.bestNextHop;
+    updateRoute(origAddr, orig);
+    if (hnaChanged && orig.bestNextHop == oldHop)
+        installHnaRoutes(orig);    // next hop unchanged, so updateRoute did not do it
+
+    // rebroadcast
+    bool fromOriginator = (sender == origAddr);
+    bool viaBestHop = (sender == orig.bestNextHop);
+    if (ogm->getTtl() > 1 && (fromOriginator || viaBestHop)) {
+        // a copy from the best next hop is forwarded once per sequence number;
+        // the direct copy is always forwarded, the originator needs it as echo
+        if (fromOriginator || !orig.rebroadcastSeqs.count(seq)) {
+            orig.rebroadcastSeqs.insert(seq);
+            int tqFwd = tqPath * (TQ_MAX - hopPenalty) / TQ_MAX;
+            auto copy = makeShared<BatmanOgm>(*ogm);
+            copy->setPrevSender(sender);
+            copy->setTq((uint8_t)tqFwd);
+            copy->setTtl(ogm->getTtl() - 1);
+            copy->setDirectLink(fromOriginator);
+            sendOgm(copy, uniform(0, ogmJitterPar->doubleValue()));
+            emit(ogmForwardedSignal, 1L);
+        }
+    }
 }
 
-// Q1.4: select the best next hop (with hysteresis) and install/replace the /32 route.
+// ---------------------------------------------------------------------------
+// Q1.4: routing table
+// ---------------------------------------------------------------------------
 void Batman::updateRoute(const Ipv4Address& origAddr, OriginatorEntry& orig)
 {
-    // TODO
+    // best candidate
+    Ipv4Address best;
+    int bestAvg = -1;
+    for (const auto& n : orig.neighbors) {
+        int avg = averageTq(orig, n.second);
+        if (avg > bestAvg) {
+            bestAvg = avg;
+            best = n.first;
+        }
+    }
+    // current next hop
+    int curAvg = -1;
+    if (!orig.bestNextHop.isUnspecified()) {
+        auto it = orig.neighbors.find(orig.bestNextHop);
+        if (it != orig.neighbors.end())
+            curAvg = averageTq(orig, it->second);
+    }
+
+    Ipv4Address newHop = orig.bestNextHop;
+    if (curAvg < 0)     // no route yet, or the next hop was purged
+        newHop = bestAvg > 0 ? best : Ipv4Address::UNSPECIFIED_ADDRESS;
+    else if (best != orig.bestNextHop && bestAvg >= curAvg + tqHysteresis)
+        newHop = best;  // switch only if the gain is large enough
+
+    if (newHop.isUnspecified()) {
+        if (orig.route != nullptr || !orig.hnaRoutes.empty())
+            removeRoutes(orig);
+        orig.bestNextHop = Ipv4Address::UNSPECIFIED_ADDRESS;
+        orig.bestTq = 0;
+        return;
+    }
+
+    orig.bestTq = (newHop == best) ? bestAvg : curAvg;
+    if (orig.route == nullptr) {
+        auto route = new Ipv4Route();
+        route->setDestination(origAddr);
+        route->setNetmask(Ipv4Address::ALLONES_ADDRESS);
+        route->setGateway(newHop);
+        route->setInterface(interface);
+        route->setSourceType(IRoute::MANET);
+        route->setSource(this);
+        routingTable->addRoute(route);
+        orig.route = route;
+        orig.bestNextHop = newHop;
+        emit(routeChangedSignal, 0L);
+        EV_INFO << "BATMAN: route to " << origAddr << " via " << newHop << " (TQ " << orig.bestTq << ")\n";
+        installHnaRoutes(orig);
+    }
+    else if (newHop != orig.bestNextHop) {
+        EV_INFO << "BATMAN: route to " << origAddr << " changed " << orig.bestNextHop << " -> " << newHop
+                << " (TQ " << orig.bestTq << ")\n";
+        orig.route->setGateway(newHop);
+        orig.bestNextHop = newHop;
+        emit(routeChangedSignal, 1L);
+        installHnaRoutes(orig);
+    }
 }
 
-// Q1.4: remove all routes (host route and HNA routes) of an originator.
 void Batman::removeRoutes(OriginatorEntry& orig)
 {
-    // TODO
+    if (orig.route != nullptr) {
+        routingTable->deleteRoute(orig.route);   // no-op if already gone
+        orig.route = nullptr;
+        emit(routeChangedSignal, 2L);
+    }
+    for (auto r : orig.hnaRoutes)
+        routingTable->deleteRoute(r);
+    orig.hnaRoutes.clear();
+    orig.bestNextHop = Ipv4Address::UNSPECIFIED_ADDRESS;
+    orig.bestTq = 0;
 }
 
-// Q1.4: called every purgeInterval; drop originators and neighbors not heard
-// for originatorTimeout.
 void Batman::purgeOriginators()
 {
-    // TODO
+    simtime_t now = simTime();
+    bool countChanged = false;
+    for (auto it = originators.begin(); it != originators.end();) {
+        OriginatorEntry& orig = it->second;
+        bool hopLost = false;
+        for (auto nit = orig.neighbors.begin(); nit != orig.neighbors.end();) {
+            if (now - nit->second.lastSeen > originatorTimeout) {
+                if (nit->first == orig.bestNextHop)
+                    hopLost = true;
+                nit = orig.neighbors.erase(nit);
+            }
+            else
+                ++nit;
+        }
+        if (now - orig.lastSeen > originatorTimeout || orig.neighbors.empty()) {
+            EV_INFO << "BATMAN: originator " << it->first << " timed out\n";
+            removeRoutes(orig);
+            it = originators.erase(it);
+            countChanged = true;
+            continue;
+        }
+        if (hopLost)
+            updateRoute(it->first, orig);   // pick another neighbor or remove
+        ++it;
+    }
+    if (countChanged)
+        emit(originatorCountSignal, (long)originators.size());
 }
 
-// Q2.1: install one network route per announced prefix of this originator.
+// ---------------------------------------------------------------------------
+// Q2.1: one network route per announced prefix, through the best next hop
+// ---------------------------------------------------------------------------
 void Batman::installHnaRoutes(OriginatorEntry& orig)
 {
-    // TODO
+    for (auto r : orig.hnaRoutes)
+        routingTable->deleteRoute(r);
+    orig.hnaRoutes.clear();
+    if (orig.bestNextHop.isUnspecified())
+        return;
+    for (const auto& p : orig.hna) {
+        bool own = false;
+        for (const auto& o : ownHna)
+            if (o == p)
+                own = true;
+        if (own)
+            continue;   // we announce it ourselves
+        auto route = new Ipv4Route();
+        route->setDestination(p.first);
+        route->setNetmask(Ipv4Address::makeNetmask(p.second));
+        route->setGateway(orig.bestNextHop);
+        route->setInterface(interface);
+        route->setSourceType(IRoute::MANET);
+        route->setSource(this);
+        routingTable->addRoute(route);
+        orig.hnaRoutes.push_back(route);
+    }
 }
 
 } // namespace inet
