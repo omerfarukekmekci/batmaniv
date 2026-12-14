@@ -121,13 +121,13 @@ def load(config):
 
 
 def ci95(values):
-    """mean and half-width of the 95% confidence interval"""
+    """mean and half-width of the 95% confidence interval (nan if there is only one value)"""
     a = np.array([v for v in values if v is not None and not math.isnan(v)], dtype=float)
     n = len(a)
     if n == 0:
         return float("nan"), float("nan"), 0
     if n == 1:
-        return a[0], 0.0, 1
+        return a[0], float("nan"), 1     # no interval can be given for a single value
     h = stats.t.ppf(0.975, n - 1) * a.std(ddof=1) / math.sqrt(n)
     return a.mean(), h, n
 
@@ -135,6 +135,8 @@ def ci95(values):
 def fmt(m, h, digits=2):
     if math.isnan(m):
         return "n/a"
+    if math.isnan(h):
+        return f"{m:.{digits}f} (one seed, no CI)"
     return f"{m:.{digits}f} ± {h:.{digits}f}"
 
 
@@ -272,7 +274,7 @@ def q2_gateway():
         t, rtt = v.get(("Q2_Gateway.node[0].app[0]", "rtt:vector"), (np.array([]), np.array([])))
         before.append(np.sum(t < 60))
         after.append(np.sum(t >= 60))
-        rtts.extend(1000 * rtt[t < 60])
+        rtts.append(1000 * np.mean(rtt[t < 60]) if np.any(t < 60) else float("nan"))   # one mean per seed
         if r.rep == 0:
             plt.figure(figsize=(6, 3.5))
             plt.plot(t, 1000 * rtt, "o", ms=3)
@@ -389,44 +391,87 @@ def busiest_relay():
     return ranking[0][0] if ranking else None
 
 
-def q3_failure():
+FAIL_T = 120.0        # host[12] shuts down
+MIN_GAP = 0.3         # three packet intervals
+
+
+def sink_packets(run):
+    """{sink module: (send times, arrival times)} of the delivered packets of every flow"""
+    vecs = run.vectors(lambda m, n: ".app[0]" in m and n == "endToEndDelay:vector")
+    return {m: (t - d, t) for (m, n), (t, d) in vecs.items()}
+
+
+def recovery_time(sent, arrived):
+    """time from the shutdown to the arrival of the first packet that was sent after it.
+    Packets sent earlier are ignored: they may already have passed the failed relay."""
+    late = arrived[sent >= FAIL_T]
+    return late.min() - FAIL_T if len(late) else float("inf")
+
+
+def q3_failure(baseline):
+    """baseline: 30-node Q3_Density runs. They use the same seeds and are identical to the
+    Q3_Failure runs until the shutdown, so they show what each flow does without a failure."""
     runs = load("Q3_Failure")
-    rec = defaultdict(list)
-    affected = defaultdict(int)
-    unrecovered = defaultdict(int)
-    flows = defaultdict(int)
-    pdr = defaultdict(list)
+    base = {(r.itervars["router"], r.rep): r for r in baseline}
+    none = (np.array([]), np.array([]))
+    flow_rec = defaultdict(list)      # recovery time of every affected flow
+    seed_rec = defaultdict(list)      # mean recovery time of the affected flows, one value per seed
+    unrecovered, flows, active = defaultdict(int), defaultdict(int), defaultdict(int)
+    pdr, pdr_base = defaultdict(list), defaultdict(list)
+    details = []
     for r in runs:
         router = ROUTER_NAMES[r.itervars["router"].strip('"')]
+        b = base.get((r.itervars["router"], r.rep))
+        if b is None:
+            print(f"Q3_Failure: no Q3_Density baseline for {router} seed {r.rep}, run skipped")
+            continue
         pdr[router].append(q3_metrics(r)["PDR"])
-        vecs = r.vectors(lambda m, n: ".app[0]" in m and n == "packetReceived:vector(packetBytes)")
-        for (m, n), (t, v) in vecs.items():
+        pdr_base[router].append(q3_metrics(b)["PDR"])
+        fail_flows, base_flows = sink_packets(r), sink_packets(b)
+        this_seed = []
+        for i in range(5, 10):        # sinks host[5..9]
+            m = f"Q3_MeshStats.host[{i}].app[0]"
             flows[router] += 1
-            before = t[(t >= 110) & (t < 120)]
-            if len(before) == 0:
-                continue          # flow was not delivering before the failure
-            after = t[t >= 120]
-            first = after[0] if len(after) else None
-            if first is None:
-                affected[router] += 1
+            sent, arrived = fail_flows.get(m, none)
+            if not np.any((sent >= FAIL_T - 10) & (sent < FAIL_T)):
+                continue              # the flow was not delivering before the shutdown
+            active[router] += 1
+            t_fail = recovery_time(sent, arrived)
+            t_base = recovery_time(*base_flows.get(m, none))
+            if math.isinf(t_base) or t_fail - t_base <= MIN_GAP:
+                continue              # not interrupted, or the same gap exists without the failure
+            details.append((router, r.rep, f"host[{i - 5}] → host[{i}]",
+                            "never" if math.isinf(t_fail) else f"{t_fail:.2f}", f"{t_base:.2f}"))
+            if math.isinf(t_fail):
                 unrecovered[router] += 1
-                continue
-            if first - 120 > 0.3:     # more than three missed packets: the flow was interrupted
-                affected[router] += 1
-                rec[router].append(first - 120)
+            else:
+                flow_rec[router].append(t_fail)
+                this_seed.append(t_fail)
+        if this_seed:
+            seed_rec[router].append(np.mean(this_seed))
     rows = []
     for ro in ROUTER_ORDER:
-        m, h, n = ci95(rec[ro])
-        rows.append((ro, fmt(m, h), n, unrecovered[ro], flows[ro], fmt(*ci95(pdr[ro])[:2], 3)))
+        m, h, n = ci95(seed_rec[ro])
+        rows.append((ro, fmt(m, h), n, len(flow_rec[ro]) + unrecovered[ro], unrecovered[ro], active[ro], flows[ro],
+                     fmt(*ci95(pdr[ro])[:2], 3), fmt(*ci95(pdr_base[ro])[:2], 3)))
     table("Q3_Failure – route recovery time after the relay shuts down at t = 120 s",
-          ["protocol", "recovery time [s] (affected flows)", "affected flows that recovered",
-           "affected flows that never recovered", "flows in total", "PDR"], rows)
+          ["protocol", "recovery time [s]", "seeds with a recovered flow", "affected flows", "never recovered",
+           "flows delivering before the shutdown", "flows in total", "PDR", "PDR without failure"], rows)
+    table("Q3_Failure – affected flows (recovery time without failure = same seed in Q3_Density)",
+          ["protocol", "seed", "flow", "recovery time [s]", "without failure [s]"], details)
     plt.figure(figsize=(6, 4))
-    ms = [ci95(rec[ro]) for ro in ROUTER_ORDER]
-    plt.bar(ROUTER_ORDER, [m for m, h, n in ms], yerr=[h for m, h, n in ms], capsize=6,
-            color=[COLORS[ro] for ro in ROUTER_ORDER])
+    for x, ro in enumerate(ROUTER_ORDER):
+        m, h, n = ci95(seed_rec[ro])
+        if n:
+            plt.bar(x, m, yerr=None if math.isnan(h) else h, capsize=6, color=COLORS[ro], alpha=0.7)
+            plt.plot([x] * len(flow_rec[ro]), flow_rec[ro], "k.", ms=5)
+    plt.xticks(range(len(ROUTER_ORDER)),
+               [f"{ro}\n({len(seed_rec[ro])} seeds)" if seed_rec[ro] else f"{ro}\n(no affected flows)"
+                for ro in ROUTER_ORDER])
+    plt.xlim(-0.5, len(ROUTER_ORDER) - 0.5)
+    plt.ylim(bottom=0)
     plt.ylabel("route recovery time [s]")
-    plt.title("Q3_Failure: recovery time of affected flows")
+    plt.title("Q3_Failure: recovery time (dots: affected flows)")
     plt.grid(True, axis="y", alpha=0.3)
     plt.tight_layout()
     plt.savefig(os.path.join(PLOTS, "q3_failure_recovery.png"), dpi=150)
@@ -443,7 +488,7 @@ def q3():
         q3_sweep("Q3_OgmInterval", "ogmInterval", "ogmInterval [s]", "q3_ogminterval")
     print("busiest relay:", busiest_relay())
     if glob.glob(os.path.join(RESULTS, "Q3_Failure-*.sca")):
-        q3_failure()
+        q3_failure(base30)
 
 
 PARTS = {"q1": [q1_chain, q1_diamond, q1_grid], "q2": [q2_gateway, q2_asymmetric], "q3": [q3]}
